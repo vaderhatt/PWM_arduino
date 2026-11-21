@@ -23,10 +23,10 @@ const unsigned int FAN_MAX_VALID_RPM = 3500;
 const uint32_t TACH_MIN_PULSE_US = 60000000UL / ((uint32_t)FAN_MAX_VALID_RPM * TACH_PULSES_PER_REV);
 
 // Fan curve with hysteresis to prevent oscillation
-const float FAN_START_TEMP = 50.0;
-const float FAN_FULL_TEMP  = 75.0;
+const float FAN_START_TEMP = 65.0;
+const float FAN_FULL_TEMP  = 80.0;  // 100% exactly at the throttling threshold
 const float HYSTERESIS     = 3.0;
-const int FAN_MIN_PWM      = 64;   // ~25%, ARCTIC curve is already ~1000 RPM here
+const int FAN_MIN_PWM      = 51;   // ~20%, ARCTIC curve is already ~1000 RPM here
 const int FAN_KICK_PWM     = 180;  // short spin-up pulse when starting from 0
 const unsigned int FAN_KICK_MS = 700;
 const uint32_t DATA_TIMEOUT_MS = 3000UL;

@@ -58,7 +58,7 @@ the bridge. The initial GPU inventory still needs to be checked by the operator.
 ## Fan safety behavior
 
 - At Arduino startup, PWM is 100% until a complete valid sample arrives.
-- PWM reaches 100% at **75°C** on the hottest reported GPU; the normal ramp starts at 50°C.
+- PWM reaches 100% at **80°C** on the hottest reported GPU (the throttling threshold); the normal ramp starts at 65°C.
 - After **3 seconds without a valid sample**, PWM is forced to 100%, including with no LCD attached.
 - `FAULT`, malformed/out-of-range/non-finite values, incomplete pairs, oversized frames,
   and more than 10 GPUs immediately force 100%. An invalid prefix is never accepted
@@ -153,9 +153,9 @@ sudo gpasswd -a $USER dialout
 | LCD I2C addr | auto-detected | Common PCF8574 addresses |
 | Fan PWM pin | `D9` | Timer1 OC1A, 25 kHz PWM |
 | Fan tach pin | `D2` | INT0, `INPUT_PULLUP` |
-| Fan min PWM | `64` | ~25% duty, calibrated for ARCTIC P12 Pro PST |
+| Fan min PWM | `51` | ~20% duty, calibrated for ARCTIC P12 Pro PST |
 | Fan kick | `180` for 700 ms | Spin-up pulse when starting from 0 |
-| Temp ramp | `50°C` to `75°C` | Fan speed ramp range |
+| Temp ramp | `65°C` to `80°C` | Fan speed ramp range (full speed at throttling threshold) |
 | Data timeout | `3000 ms` | 100% PWM without a valid GPU sample |
 | Tach calibration | `2 pulses/rev` | Standard PC-fan setting; ~10 ms edges observed at full PWM are consistent with ~3000 RPM |
 | Tach noise threshold | derived from `3500 RPM` and pulses/rev | About 8571 µs at 2 pulses/rev; accepts 3000 RPM without dropping alternate edges |

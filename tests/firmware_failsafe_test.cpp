@@ -39,10 +39,12 @@ int main() {
   receive("STATUS\n");
   fullSpeed();
   receive("60 20\r\n");
+  assert(haveValidData && currentFanPwm == 0);
+  receive("70 20\r\n");
   assert(haveValidData && currentFanPwm > 0 && currentFanPwm < 255);
-  receive("74 20\n");
+  receive("79 20\n");
   assert(currentFanPwm < 255);
-  receive("75 20\n");
+  receive("80 20\n");
   assert(currentFanPwm == 255 && OCR1A == FAN_PWM_TOP);
   receive("90 20\n");
   assert(currentFanPwm == 255);
@@ -75,12 +77,12 @@ int main() {
   assert(haveValidData && currentFanPwm == 255);
 
   receive("40 0\n");
-  receive("50 0\n");
+  receive("66 0\n");
   assert(fanKicking);
-  receive("75 0\n");
+  receive("80 0\n");
   assert(currentFanPwm == 255 && !fanKicking);
   receive("40 0\n");
-  receive("50 0\n");
+  receive("66 0\n");
   assert(fanKicking);
   receive("FAULT\n");
   clockMs += 1000;
