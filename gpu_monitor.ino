@@ -1,9 +1,15 @@
 #include <Wire.h>
 #include <LiquidCrystal_I2C.h>
 #include <math.h>
+#include <avr/wdt.h>
 
 #define LCD_COLS    20
 #define LCD_ROWS    4
+
+// Independent watchdog: if loop() stalls, the MCU resets and setup() forces 100% PWM.
+// 2 s is long enough for the slowest path (I2C LCD writes) and short enough to stay ahead
+// of a hot GPU cooling down without fan control.
+const uint8_t WDT_TIMEOUT = WDTO_2S;
 
 // Fan PWM pin: Nano D9 is Timer1 OC1A. 4-wire PC fans expect ~25 kHz PWM.
 const int fanPwmPin = 9;
@@ -173,6 +179,11 @@ void lcdPrintPadded(uint8_t col, uint8_t row, const char* text) {
 }
 
 void setup() {
+  // Watchdog hygiene FIRST, before anything slow: a WDT reset leaves WDRF set and the WDT
+  // still armed on this core. Not clearing it here reset-loops the MCU before loop() starts.
+  MCUSR = 0;
+  wdt_disable();
+
   // Baud rate must match Python script.
   Serial.begin(9600);
 
@@ -203,9 +214,14 @@ void setup() {
 
   Serial.print("GPU Monitor OK LCD=0x");
   Serial.println(lcdAddr, HEX);
+
+  // Arm the independent watchdog last, after the slow I2C/LCD probing above.
+  // A reset here re-enters setup(), which already forced 100% PWM via enterFailsafe().
+  wdt_enable(WDT_TIMEOUT);
 }
 
 void loop() {
+  wdt_reset();          // prove loop() is still progressing
   checkDataTimeout();
   updateFanRpm();
   updateFanKick();
@@ -254,11 +270,12 @@ void loop() {
     char line[21];
     snprintf(line, sizeof(line), "LCD I2C: 0x%02X", lcdAddr);
     lcdPrintPadded(0, 1, line);
-    snprintf(line, sizeof(line), "RPM %4u", fanRpm);
+    snprintf(line, sizeof(line), "Fan 100%%");
     lcdPrintPadded(0, 2, line);
     lcdPrintPadded(0, 3, "Fan 100%: FAILSAFE");
     waitingShown = true;
   }
+  wdt_reset();          // the LCD path above can block on I2C; prove we finished it
 }
 
 void updateFanKick() {
@@ -391,12 +408,24 @@ bool processMessage(const char* msg) {
   lastFanPwm = fanPwm;
 
   // === DISPLAY ===
+  // Two GPUs share a 20-column row (10 columns each), so four GPUs fit above the fan status.
+  // Each cell is exactly 10 chars: "G0 52C  0%" (index, temp, percent with no gap).
   if (lcdReady) {
     char line[21];
-    int dataLines = min(numGpus, LCD_ROWS - 1);
-    for (int i = 0; i < dataLines; i++) {
-      snprintf(line, sizeof(line), "GPU%d %2dC %3d%%", i, (int)temps[i], (int)loads[i]);
-      lcdPrintPadded(0, i, line);
+    int dataLines = min((numGpus + 1) / 2, LCD_ROWS - 1);
+    for (int lineNo = 0; lineNo < dataLines; lineNo++) {
+      line[0] = '\0';
+      for (int col = 0; col < 2; col++) {
+        int idx = lineNo * 2 + col;
+        char cell[11];
+        if (idx < numGpus) {
+          snprintf(cell, sizeof(cell), "G%d %2dC%3d%%", idx, (int)temps[idx], (int)loads[idx]);
+        } else {
+          snprintf(cell, sizeof(cell), "%10s", "");
+        }
+        strncat(line, cell, sizeof(line) - strlen(line) - 1);
+      }
+      lcdPrintPadded(0, lineNo, line);
     }
 
     for (int lineNo = dataLines; lineNo < LCD_ROWS - 1; lineNo++) {
@@ -404,10 +433,11 @@ bool processMessage(const char* msg) {
     }
 
     int fanPct = map(fanPwm, 0, 255, 0, 100);
+    // No tachometer wired on this build: show duty only.
     if (fanKicking) {
-      snprintf(line, sizeof(line), "Fan kick RPM %4u", fanRpm);
+      snprintf(line, sizeof(line), "Fan kick  %3d%%", fanPct);
     } else {
-      snprintf(line, sizeof(line), "Fan %3d%% RPM %4u", fanPct, fanRpm);
+      snprintf(line, sizeof(line), "Fan %3d%%", fanPct);
     }
     lcdPrintPadded(0, LCD_ROWS - 1, line);
   }
