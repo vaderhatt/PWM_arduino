@@ -45,8 +45,9 @@ Example:
 
 Update interval: 1 second. Baud rate: 9600.
 
-For diagnostics, `STATUS\n` returns `STATUS PWM=... RPM=... TACH_US=... PPR=... VALID=...`.
-PWM is 0–255; TACH_US is the mean accepted tach pulse interval. STATUS requests
+For diagnostics, `STATUS\n` returns `STATUS PWM=... TARGET=... SMOOTH=... RPM=... TACH_US=... PPR=... VALID=...`.
+PWM and TARGET are 0–255; SMOOTH is the EMA-filtered max GPU temperature in °C;
+TACH_US is the mean accepted tach pulse interval. STATUS requests
 do not refresh the GPU-data timeout or change the commanded speed. Stop the bridge
 before opening a separate serial monitor; opening the port may reset the Nano.
 
@@ -58,12 +59,14 @@ the bridge. The initial GPU inventory still needs to be checked by the operator.
 ## Fan safety behavior
 
 - At Arduino startup, PWM is 100% until a complete valid sample arrives.
-- PWM reaches 100% at **80°C** on the hottest reported GPU (the throttling threshold); the normal ramp starts at 65°C.
+- Fans never stop completely: below 55°C they hold a silent continuous idle floor (**12% / PWM 31**, ~800 RPM on ARCTIC P12 Pro PST, safely above the 5% 0-dB cutoff), eliminating zero-RPM start/stop cycling and loud kick-start bursts.
+- The hottest GPU temperature is filtered with an asymmetric EMA (**~3 s rising**, **~16 s falling** at 1 Hz telemetry, matching `hpz8-cpu-curve`), with immediate lag bypass for rising temperatures at **≥ 78°C**, and mapped continuously across the piecewise-linear 55–80°C curve.
+- `OCR1A` ramps smoothly at 50 Hz (+4 OCR/20 ms rising ≈ 31%/s, −1 OCR/20 ms falling ≈ 7.8%/s) so 1 Hz updates glide seamlessly. At **80°C** (the throttling threshold), PWM snaps to **100% immediately** with zero ramp delay.
 - After **3 seconds without a valid sample**, PWM is forced to 100%, including with no LCD attached.
 - `FAULT`, malformed/out-of-range/non-finite values, incomplete pairs, oversized frames,
   and more than 10 GPUs immediately force 100%. An invalid prefix is never accepted
   as a complete sample. Blank line delimiters do not refresh the timer.
-- A fault cancels any pending spin-up kick. A valid sample resumes normal temperature control.
+- A fault immediately cancels any active ramp, resets temperature smoothing, and forces 100%. A valid sample snaps smoothing to the fresh temperature and ramps cleanly to the target duty.
 - With current Arduino AVR cores, a Wire/I2C timeout disables the LCD so a failed display
   does not indefinitely block fan supervision.
 
@@ -153,9 +156,10 @@ sudo gpasswd -a $USER dialout
 | LCD I2C addr | auto-detected | Common PCF8574 addresses |
 | Fan PWM pin | `D9` | Timer1 OC1A, 25 kHz PWM |
 | Fan tach pin | `D2` | INT0, `INPUT_PULLUP` |
-| Fan min PWM | `51` | ~20% duty, calibrated for ARCTIC P12 Pro PST |
-| Fan kick | `180` for 700 ms | Spin-up pulse when starting from 0 |
-| Temp ramp | `65°C` to `80°C` | Fan speed ramp range (full speed at throttling threshold) |
+| Fan min PWM | `31` | ~12% (~800 RPM on ARCTIC P12 Pro PST), always-on quiet floor safely above 5% stop cutoff |
+| Temp EMA | `alpha_up=0.28`, `alpha_down=0.06` | ~3 s rising / ~16 s falling at 1 Hz telemetry; rising ≥ 78°C bypasses lag immediately |
+| PWM ramp | `20 ms` step (`+4`/`-1` OCR) | 50 Hz `OCR1A` glide (~31%/s up, ~7.8%/s down); bypassed immediately at 100% / failsafe |
+| Fan curve | `55°C` to `80°C` | Piecewise-linear: 55°C→12%, 65°C→20%, 70°C→30%, 74°C→50%, 77°C→73%, 80°C→100% |
 | Data timeout | `3000 ms` | 100% PWM without a valid GPU sample |
 | Tach calibration | `2 pulses/rev` | Standard PC-fan setting; ~10 ms edges observed at full PWM are consistent with ~3000 RPM |
 | Tach noise threshold | derived from `3500 RPM` and pulses/rev | About 8571 µs at 2 pulses/rev; accepts 3000 RPM without dropping alternate edges |
@@ -243,9 +247,10 @@ g++ -std=c++11 -Wall -Wextra -I tests/stubs tests/firmware_failsafe_test.cpp -o 
 /tmp/firmware_failsafe_test
 ```
 
-They cover startup, the 3-second boundary, recovery, 75°C, interrupted spin-up,
-invalid and oversized input, clock wraparound, serial flooding, display timeout,
-failed/partial GPU reads, and GPU disappearance. Compile with the Arduino CLI as
+They cover startup, the 3-second boundary, recovery, always-on idle floor,
+asymmetric EMA spike/cooldown damping, 78°C urgent bypass, 80°C immediate full speed,
+smooth PWM ramping and fault cancellation, invalid and oversized input, clock wraparound,
+serial flooding, display timeout, failed/partial GPU reads, and GPU disappearance. Compile with the Arduino CLI as
 shown above as well. These checks do not replace a physical test of PWM voltage,
 frequency, fan response, and tachometer calibration.
 

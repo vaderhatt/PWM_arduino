@@ -22,15 +22,57 @@ const unsigned long TACH_TIMEOUT_US = 2000000UL;
 const unsigned int FAN_MAX_VALID_RPM = 3500;
 const uint32_t TACH_MIN_PULSE_US = 60000000UL / ((uint32_t)FAN_MAX_VALID_RPM * TACH_PULSES_PER_REV);
 
-// Fan curve with hysteresis to prevent oscillation
-const float FAN_START_TEMP = 65.0;
-const float FAN_FULL_TEMP  = 80.0;  // 100% exactly at the throttling threshold
-const float HYSTERESIS     = 3.0;
-const int FAN_MIN_PWM      = 51;   // ~20%, ARCTIC curve is already ~1000 RPM here
-const int FAN_KICK_PWM     = 180;  // short spin-up pulse when starting from 0
-const unsigned int FAN_KICK_MS = 700;
+// Smooth fan control (same asymmetric EMA philosophy as hpz8-cpu-curve):
+// - Always-on silent idle floor (never stops fans, eliminating zero-RPM start/stop
+//   chatter and loud kick-start bursts on passive Tesla GPUs).
+// - Asymmetric EMA on max GPU temp: ~3 s rising, ~16 s falling at 1 Hz telemetry;
+//   rising readings >= 78 C bypass EMA lag immediately.
+// - 50 Hz fine-grained OCR1A slew ramp in loop(), bypassed immediately at 100% / failsafe.
+const int FAN_MIN_PWM          = 31;     // ~12% (~800 RPM on ARCTIC P12 Pro PST, safely above 5% stop)
+const float FAN_ALPHA_UP       = 0.28f;  // ~3 s rising time constant at 1 Hz
+const float FAN_ALPHA_DOWN     = 0.06f;  // ~16 s falling time constant at 1 Hz
+const float FAN_URGENT_TEMP    = 78.0f;  // rising >= 78C bypasses smoothing immediately
+const uint32_t FAN_RAMP_STEP_MS = 20UL;  // 50 Hz OCR1A updates
+const uint16_t FAN_RAMP_UP_OCR   = 4U;   // ~31%/s max acceleration
+const uint16_t FAN_RAMP_DOWN_OCR = 1U;   // ~7.8%/s gentle deceleration
 const uint32_t DATA_TIMEOUT_MS = 3000UL;
 const uint8_t SERIAL_BYTES_PER_LOOP = 64;
+
+struct FanPoint { float temp; int pwm; };
+const FanPoint FAN_CURVE[] = {
+  { 55.0f,  31 },  // ~12% (~800 RPM): silent continuous idle floor (never stops)
+  { 65.0f,  51 },  // ~20% (~1000 RPM): quiet light-load airflow
+  { 70.0f,  77 },  // ~30% (~1250 RPM): still quiet
+  { 74.0f, 128 },  // ~50%
+  { 77.0f, 185 },  // ~73%
+  { 80.0f, 255 },  // 100% exactly at throttling threshold
+};
+const uint8_t FAN_CURVE_POINTS = sizeof(FAN_CURVE) / sizeof(FAN_CURVE[0]);
+
+// Interpolate the piecewise-linear curve; clamps outside the table.
+int curvePwm(float temp) {
+  if (temp <= FAN_CURVE[0].temp) return FAN_CURVE[0].pwm;
+  for (uint8_t i = 1; i < FAN_CURVE_POINTS; i++) {
+    const FanPoint& a = FAN_CURVE[i - 1];
+    const FanPoint& b = FAN_CURVE[i];
+    if (temp <= b.temp) {
+      if (b.temp <= a.temp) return b.pwm;
+      float frac = (temp - a.temp) / (b.temp - a.temp);
+      return (int)(a.pwm + frac * (b.pwm - a.pwm) + 0.5f);
+    }
+  }
+  return FAN_CURVE[FAN_CURVE_POINTS - 1].pwm;
+}
+
+// Asymmetric EMA temperature filter matching hpz8-cpu-curve (~3 s up, ~16 s down).
+// First valid reading after boot/failsafe and rising urgent readings bypass lag.
+float smoothTemp(bool hasPrev, float prev, float rawTemp) {
+  if (!hasPrev || (rawTemp >= FAN_URGENT_TEMP && rawTemp > prev)) {
+    return rawTemp;
+  }
+  float alpha = (rawTemp > prev) ? FAN_ALPHA_UP : FAN_ALPHA_DOWN;
+  return prev + (rawTemp - prev) * alpha;
+}
 
 // Serial protocol: temperature/load pairs, or "FAULT\n" if GPU data is unavailable.
 #define MAX_GPUS       10
@@ -45,9 +87,9 @@ static char rxBuf[MAX_MSG_LEN];
 static uint8_t rxIdx = 0;
 static bool rxOverflow = false;
 
-// Fan state for hysteresis
-static float lastFanTemp = 0.0;
-static int lastFanPwm    = 255;
+// Fan smoothing and failsafe state
+static bool hasSmoothedTemp = false;
+static float smoothedTemp = 0.0f;
 static uint32_t lastMessageMs = 0;
 static bool haveValidData = false;
 static bool waitingShown = false;
@@ -58,10 +100,11 @@ static volatile unsigned int tachIntervalCount = 0;
 static uint32_t lastRpmSampleMs = 0;
 static uint32_t lastAvgTachUs = 0;
 static unsigned int fanRpm = 0;
+static uint16_t currentFanOcr = FAN_PWM_TOP;
+static uint16_t targetFanOcr = FAN_PWM_TOP;
 static int currentFanPwm = 255;
 static int targetFanPwm = 255;
-static bool fanKicking = false;
-static unsigned long fanKickUntilMs = 0;
+static uint32_t lastRampMs = 0;
 
 void tachPulse() {
   uint32_t now = micros();
@@ -93,41 +136,80 @@ void setupFanPwm25k() {
   TCCR1B = _BV(WGM13) | _BV(WGM12) | _BV(CS10);
 }
 
-void setFanPwm(int pwm) {
-  if (pwm < 0) pwm = 0;
-  if (pwm > 255) pwm = 255;
-  currentFanPwm = pwm;
-  OCR1A = (unsigned int)(((unsigned long)pwm * FAN_PWM_TOP) / 255UL);
+uint16_t pwmToOcr(int pwm) {
+  if (pwm <= 0) return 0;
+  if (pwm >= 255) return FAN_PWM_TOP;
+  return (uint16_t)(((uint32_t)pwm * FAN_PWM_TOP + 127UL) / 255UL);
+}
+
+int ocrToPwm(uint16_t ocr) {
+  if (ocr >= FAN_PWM_TOP) return 255;
+  return (int)(((uint32_t)ocr * 255UL + (FAN_PWM_TOP / 2UL)) / FAN_PWM_TOP);
+}
+
+void setFanOcr(uint16_t ocr) {
+  if (ocr > FAN_PWM_TOP) ocr = FAN_PWM_TOP;
+  currentFanOcr = ocr;
+  currentFanPwm = ocrToPwm(ocr);
+  OCR1A = ocr;
+}
+
+void setFanOcrImmediate(uint16_t ocr) {
+  setFanOcr(ocr);
+  lastRampMs = millis();
 }
 
 void applyFanTarget(int pwm) {
-  if (pwm < 0) pwm = 0;
+  if (pwm < FAN_MIN_PWM) pwm = FAN_MIN_PWM;
   if (pwm > 255) pwm = 255;
 
+  bool wasSteady = (currentFanOcr == targetFanOcr);
   targetFanPwm = pwm;
+  targetFanOcr = pwmToOcr(pwm);
+
+  // Full speed (throttling threshold) bypasses slew limiting immediately.
   if (pwm == 255) {
-    fanKicking = false;
-    setFanPwm(255);
-    return;
-  }
-  if (pwm > 0 && currentFanPwm == 0) {
-    fanKicking = true;
-    fanKickUntilMs = millis() + FAN_KICK_MS;
-    setFanPwm(max(pwm, FAN_KICK_PWM));
+    setFanOcrImmediate(FAN_PWM_TOP);
     return;
   }
 
-  if (!fanKicking) {
-    setFanPwm(pwm);
+  if (wasSteady) {
+    lastRampMs = millis();
+  }
+}
+
+void updateFanRamp() {
+  uint32_t now = millis();
+  if (currentFanOcr == targetFanOcr) {
+    lastRampMs = now;
+    return;
+  }
+
+  uint32_t elapsed = now - lastRampMs;
+  if (elapsed < FAN_RAMP_STEP_MS) return;
+
+  uint32_t ticks = elapsed / FAN_RAMP_STEP_MS;
+  lastRampMs += ticks * FAN_RAMP_STEP_MS;
+  if (ticks > FAN_PWM_TOP) ticks = FAN_PWM_TOP;
+
+  if (currentFanOcr < targetFanOcr) {
+    uint32_t delta = ticks * (uint32_t)FAN_RAMP_UP_OCR;
+    uint16_t gap = targetFanOcr - currentFanOcr;
+    setFanOcr(delta >= gap ? targetFanOcr : (uint16_t)(currentFanOcr + delta));
+  } else {
+    uint32_t delta = ticks * (uint32_t)FAN_RAMP_DOWN_OCR;
+    uint16_t gap = currentFanOcr - targetFanOcr;
+    setFanOcr(delta >= gap ? targetFanOcr : (uint16_t)(currentFanOcr - delta));
   }
 }
 
 void enterFailsafe() {
   haveValidData = false;
-  fanKicking = false;
+  hasSmoothedTemp = false;
+  smoothedTemp = 0.0f;
   targetFanPwm = 255;
-  lastFanPwm = 255;
-  setFanPwm(255);
+  targetFanOcr = FAN_PWM_TOP;
+  setFanOcrImmediate(FAN_PWM_TOP);
 }
 
 void checkDataTimeout() {
@@ -224,7 +306,7 @@ void loop() {
   wdt_reset();          // prove loop() is still progressing
   checkDataTimeout();
   updateFanRpm();
-  updateFanKick();
+  updateFanRamp();
 
   // Bound input work so a continuous stream cannot starve the timeout check.
   uint8_t bytesRead = 0;
@@ -265,6 +347,7 @@ void loop() {
   }
 
   checkDataTimeout();
+  updateFanRamp();
   if (lcdReady && !waitingShown && !haveValidData) {
     lcdPrintPadded(0, 0, "GPU data missing");
     char line[21];
@@ -276,13 +359,6 @@ void loop() {
     waitingShown = true;
   }
   wdt_reset();          // the LCD path above can block on I2C; prove we finished it
-}
-
-void updateFanKick() {
-  if (fanKicking && (long)(millis() - fanKickUntilMs) >= 0) {
-    fanKicking = false;
-    setFanPwm(targetFanPwm);
-  }
 }
 
 void updateFanRpm() {
@@ -326,6 +402,8 @@ void updateFanRpm() {
 
 void printStatus() {
   Serial.print("STATUS PWM="); Serial.print(currentFanPwm);
+  Serial.print(" TARGET="); Serial.print(targetFanPwm);
+  Serial.print(" SMOOTH="); Serial.print(smoothedTemp, 1);
   Serial.print(" RPM="); Serial.print(fanRpm);
   Serial.print(" TACH_US="); Serial.print(lastAvgTachUs);
   Serial.print(" PPR="); Serial.print(TACH_PULSES_PER_REV);
@@ -373,42 +451,26 @@ bool processMessage(const char* msg) {
   if (numGpus == 0) return false;
 
   // Find hottest GPU for fan control
-  float maxTemp = 0.0;
-  int hotIdx = 0;
+  float maxTemp = 0.0f;
   for (int i = 0; i < numGpus; i++) {
     if (temps[i] > maxTemp) {
       maxTemp = temps[i];
-      hotIdx = i;
     }
   }
 
-  // Fan PWM with hysteresis
-  int fanPwm;
-  if (maxTemp >= FAN_FULL_TEMP) {
-    fanPwm = 255;
-  } else if (maxTemp <= FAN_START_TEMP - HYSTERESIS) {
-    fanPwm = 0;
-  } else if (maxTemp >= FAN_START_TEMP) {
-    // Ramp from minimum stable duty to 255 between START and FULL temp.
-    int range = (int)(FAN_FULL_TEMP - FAN_START_TEMP);
-    if (range <= 0) { fanPwm = 255; }
-    else { fanPwm = map((int)(maxTemp - FAN_START_TEMP), 0, range, FAN_MIN_PWM, 255); }
-  } else {
-    // Between FULL-HYST and START: hold last PWM
-    fanPwm = lastFanPwm;
-  }
+  // Smooth the hottest temperature asymmetrically (like hpz8-cpu-curve), then map
+  // continuously onto the always-spinning curve table.
+  smoothedTemp = smoothTemp(hasSmoothedTemp, smoothedTemp, maxTemp);
+  hasSmoothedTemp = true;
 
-  // Clamp and apply
-  if (fanPwm < 0) fanPwm = 0;
+  int fanPwm = curvePwm(smoothedTemp);
+  if (fanPwm < FAN_MIN_PWM) fanPwm = FAN_MIN_PWM;
   if (fanPwm > 255) fanPwm = 255;
-  if (fanPwm > 0 && fanPwm < FAN_MIN_PWM) fanPwm = FAN_MIN_PWM;
 
   applyFanTarget(fanPwm);
-  lastFanTemp = maxTemp;
-  lastFanPwm = fanPwm;
 
   // === DISPLAY ===
-  // Two GPUs share a 20-column row (10 columns each), so four GPUs fit above the fan status.
+  // Two GPUs share a 20-column row (10 columns each), so up to six GPUs fit above the fan line.
   // Each cell is exactly 10 chars: "G0 52C  0%" (index, temp, percent with no gap).
   if (lcdReady) {
     char line[21];
@@ -432,12 +494,13 @@ bool processMessage(const char* msg) {
       lcdPrintPadded(0, lineNo, "");
     }
 
-    int fanPct = map(fanPwm, 0, 255, 0, 100);
+    int curPct = map(currentFanPwm, 0, 255, 0, 100);
+    int tgtPct = map(targetFanPwm, 0, 255, 0, 100);
     // No tachometer wired on this build: show duty only.
-    if (fanKicking) {
-      snprintf(line, sizeof(line), "Fan kick  %3d%%", fanPct);
+    if (curPct != tgtPct) {
+      snprintf(line, sizeof(line), "Fan %3d%% -> %3d%%", curPct, tgtPct);
     } else {
-      snprintf(line, sizeof(line), "Fan %3d%%", fanPct);
+      snprintf(line, sizeof(line), "Fan %3d%%", curPct);
     }
     lcdPrintPadded(0, LCD_ROWS - 1, line);
   }

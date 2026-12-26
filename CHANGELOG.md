@@ -13,11 +13,12 @@
 - Start at 100% PWM and force full speed after 3 seconds without valid GPU telemetry.
 - Send explicit FAULT messages for failed/partial queries and changed GPU counts instead of a fake 0°C sample.
 - Reject malformed, non-finite, oversized, and incomplete serial frames without refreshing the valid-data timer.
-- Cancel pending spin-up targets on faults and apply a full-speed temperature demand immediately.
+- Cancel active PWM ramps and reset EMA smoothing on faults, and apply 80°C full-speed demand immediately.
 - Bound serial processing and enable Wire timeouts on supported cores to keep fan supervision responsive.
 
 ### Changed
-- Reach 100% PWM at 75°C, with the ramp still starting at 50°C.
+- Replace zero-RPM stop + 71% kick-start cycling with an always-on quiet idle floor (12% / PWM 31, ~800 RPM on ARCTIC P12 Pro PST), continuous piecewise-linear 55–80°C curve (100% at 80°C), asymmetric temperature EMA (~3 s rising, ~16 s falling, immediate bypass at rising ≥ 78°C), and 50 Hz `OCR1A` slew-rate ramping.
+- Include `TARGET` and `SMOOTH` fields in `STATUS` diagnostics and show active ramp transitions (`Fan XX% -> YY%`) on the LCD.
 
 ### Added
 - Read-only STATUS serial diagnostics, without refreshing the temperature timeout.

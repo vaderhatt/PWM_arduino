@@ -32,6 +32,7 @@ struct SerialStub {
   int available() { return static_cast<int>(input.size()); }
   char read() { char value = input.front(); input.pop_front(); return value; }
   template<class T> void print(T) {}
+  template<class T> void print(T, int) {}
   template<class T> void println(T, int) {}
   template<class T> void println(T) {}
   void receive(const std::string& bytes) { input.insert(input.end(), bytes.begin(), bytes.end()); }
